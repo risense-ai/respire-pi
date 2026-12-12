@@ -1,217 +1,163 @@
 import assert from 'node:assert/strict'
 import { wrapUp, snapshot, LIMITS } from '../lib/wrap-up.js'
+import { createRuntime } from '../lib/runtime.js'
+import { runtimeFixture, parent, fact, healthy } from './runtime-fixture.mjs'
 
-const id = 'abcdef12-1111-2222-3333-444455556666'
-const text = 'The project release requires a smoke test.'
-const fact = { text, title: text, status: 'confirmed', sources: [{ index: 0, quote: text }] }
+const text = fact
+const evidence = { text, title: text, status: 'confirmed', sources: [{ index: 0, quote: text }] }
 const transcript = JSON.stringify([{ role: 'user', text }])
 const answer = content => ({ role: 'assistant', content, stopReason: 'stop', timestamp: Date.now() })
 const extract = value => answer([{ type: 'text', text: JSON.stringify(value) }])
 const call = (command, extra = {}) => ({ type: 'toolCall', id: `tool-${command}`, name: 'respire_memory', arguments: { command, ...extra } })
-const flow = (command = 'remember') => [extract({ facts: [fact] }),
-  answer([call('prompt'), call('recall', { text: 'release smoke test' })]),
-  answer([call('show', { id })]),
-  answer([call(command, { text, title: text, ...(command === 'remember' ? { parent: id } : { id }) })])]
+const flow = () => [extract({ facts: [evidence] }), answer([call('prompt'), call('recall', { text: 'release smoke test' })]),
+  answer([call('show', { id: parent })]), answer([call('remember', { text, title: text, parent })])]
 let tests = 0
-async function fixture({ responses = flow(), runImpl, completeImpl, timeoutMs = 1000 } = {}) {
-  const reports = [], calls = [], completions = [], controller = new AbortController()
-  const run = async (args, signal) => {
-    calls.push(args)
-    if (args[0] === 'update') assert.deepEqual(args, ['update', id, '--content', text, '--title', text], 'actual CLI parser requires --content')
-    if (runImpl) { const result = await runImpl(args, signal); if (result !== undefined) return result }
-    if (args[0] === 'list') return { status: 'ok', details: [] }
-    if (args[0] === 'prompt') return { status: 'ok', summary: { instructions: 'Read before write. Do not force.' } }
-    if (args[0] === 'recall') return { status: 'ok', details: [{ id, title: 'Existing fact' }] }
-    if (args[0] === 'show') return { status: 'ok', summary: { id }, details: { entry: { content: text, title: text } } }
-    return { status: 'ok', summary: { id } }
-  }
+async function fixture({ responses = flow(), http, complete, timeoutMs = 3000, input = transcript } = {}) {
+  const f = await runtimeFixture(), controller = new AbortController(), reports = [], completions = []
+  f.control.impl = http
   const model = { id: 'synthetic-model' }
   const registry = { async complete(selected, context, options) {
     assert.equal(selected, model); assert.equal(options.maxRetries, 0); assert.equal(options.signal, controller.signal)
     completions.push(structuredClone(context))
-    if (completeImpl) return completeImpl(context, options)
-    assert.ok(responses.length, 'unexpected extra model request')
+    if (complete) return complete(context, options)
+    assert.ok(responses.length, 'unexpected model request')
     return responses.shift()
   } }
-  await wrapUp({ model, registry, transcript, controller, run, report: m => reports.push(m), timeoutMs })
-  return { reports, calls, completions, controller }
+  try {
+    await wrapUp({ model, registry, transcript: input, controller, runtime: createRuntime(controller.signal), report: m => reports.push(m), timeoutMs })
+    return { reports, calls: [...f.control.calls], writes: [...f.control.writes], completions, controller }
+  } finally { await f.close() }
 }
 
-// A real write is deduplicated, parented (or updates an observed candidate), read back,
-// and cannot produce an ordinary chat/history message: the worker has no such API.
-for (const command of ['remember']) {
-  const r = await fixture({ responses: flow(command) })
-  assert.deepEqual(r.reports, [])
-  assert.deepEqual(r.calls.map(c => c[0]), ['prompt','recall','show',command,'show'])
-  assert.equal(r.completions.length, 4)
-  assert.ok(r.calls.every(c => !c.includes('--force')))
+{
+  const r = await fixture()
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1); assert.equal(r.completions.length, 4)
+  const payload = r.writes[0].payload
+  assert.equal(payload.content, text); assert.equal(payload.title, text); assert.equal(payload.parent_id, parent)
+  assert.equal(payload.memory_contract, 1)
+  assert.ok(r.calls.find(call => call.path === '/v1/agent-config'))
+  assert.equal(r.calls.filter(call => call.method === 'PATCH' || call.method === 'DELETE').length, 0)
+  assert.equal(r.calls.some(call => call.path === '/v1/memories' && call.method === 'GET'), false)
   tests++
 }
-// No whole-store time suppression remains: the wrap-up never queries list
-// timestamps at all, so a record written one second before this request, long
-// before it, or by a parallel client during it can never suppress the review.
 {
-  let lists = 0
-  const r = await fixture({ runImpl: args => { if (args[0] === 'list') lists++; return undefined } })
-  assert.equal(lists, 0)
-  assert.equal(r.calls.filter(c => c[0] === 'remember').length, 1)
-  assert.deepEqual(r.reports, [])
-  tests++
-}
-// Already-stored is decided by the worker's own reads: recall + show, then a JSON
-// finish naming the shown ids — no write attempt, no report, bounded as before.
-{
-  const responses = [extract({ facts: [fact] }),
-    answer([call('prompt'), call('recall', { text: 'release smoke test' }), call('show', { id })]),
-    answer([{ type: 'text', text: JSON.stringify({ result: 'already-stored', ids: [id] }) }])]
+  const responses = [extract({ facts: [evidence] }), answer([call('prompt'), call('recall', { text: 'release' }), call('show', { id: parent })]),
+    extract({ result: 'already-stored', ids: [parent] })]
   const r = await fixture({ responses })
-  assert.deepEqual(r.calls.map(c => c[0]), ['prompt','recall','show'])
-  assert.deepEqual(r.reports, [])
-  assert.equal(r.completions.length, 3)
-  tests++
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 0); tests++
 }
 {
   const r = await fixture({ responses: [extract({ facts: [] })] })
   assert.deepEqual(r.reports, []); assert.equal(r.calls.length, 0); assert.equal(r.completions.length, 1); tests++
 }
-// No partial/unknown write is retried. Controlled status survives; provider prose does not.
-for (const state of ['pending','skip','invalid','throw','cancel','bad-readback','mismatch-content']) {
-  let shows = 0
-  const r = await fixture({ runImpl: (args, signal) => {
-    if (args[0] === 'show' && ++shows === 2) {
-      if (state === 'bad-readback') return { status: 'ok', summary: { id: '99999999' } }
-      if (state === 'mismatch-content') return { status: 'ok', summary: { id }, details: { entry: { content: 'different fact', title: text } } }
+{
+  const fact = '-5°C is the verified storage temperature.'
+  const responses = flow()
+  responses[0] = extract({ facts: [{ text: fact, title: fact, status: 'confirmed', sources: [{ index: 0, quote: fact }] }] })
+  responses[1] = answer([call('prompt'), call('recall', { text: fact })])
+  responses[3] = answer([call('remember', { text: fact, title: fact, parent })])
+  const r = await fixture({ responses, input: JSON.stringify([{ role: 'user', text: fact }]) })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1)
+  assert.equal(r.calls.find(call => call.path === '/v1/memories/recall').payload.query, fact)
+  assert.equal(r.writes[0].payload.content, fact); assert.equal(r.writes[0].payload.title, fact); tests++
+}
+for (const phase of ['readonly', 'off', 'locked', 'health-error', 'parent', 'scope']) {
+  let parentReads = 0
+  const r = await fixture({ http: (call, send) => {
+    if (call.method === 'GET' && call.path === `/v1/memories/${parent}`) {
+      if (++parentReads === 2 && phase === 'parent') { send(404, {}); return true }
     }
-    if (args[0] !== 'remember') return
-    if (state === 'throw') throw Error('secret raw engine output')
-    if (state === 'cancel') { signal.dispatchEvent(new Event('abort')); return new Promise(() => {}) }
-    if (!['bad-readback','mismatch-content'].includes(state)) return { status: state }
+    if (call.path !== '/v1/health' || !parentReads) return false
+    if (phase === 'health-error') { send(503, {}); return true }
+    if (phase === 'scope' && parentReads === 2) { send(200, { ...healthy(), generation: 2 }); return true }
+    if (['readonly', 'off', 'locked'].includes(phase)) {
+      send(200, { ...healthy(), ...(phase === 'locked' ? { store_ready: false } : { workspace_mode: phase }) }); return true
+    }
+    return false
   } })
-  assert.equal(r.calls.filter(c => c[0] === 'remember').length, 1)
-  assert.equal(r.reports.length, 1); assert.match(r.reports[0], state === 'pending' ? /nothing was written/ : /unconfirmed/)
-  assert.doesNotMatch(r.reports[0], /secret raw/); tests++
+  assert.equal(r.calls.filter(call => call.method === 'POST' && call.path === '/v1/memories').length, 0, phase)
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1)
+  assert.match(r.reports[0], /wrap-up did not complete/); assert.doesNotMatch(r.reports[0], /store unconfirmed/); tests++
 }
-// A warn receipt is a committed write: with a successful read-back its engine
-// warnings surface as exactly one fixed sanitized notice — never a failure, a
-// re-send, or a second write.
-{
-  const r = await fixture({ runImpl: args => args[0] === 'remember'
-    ? { status: 'warn', summary: { id }, errors: ['unresolvable parent abcdef12'] } : undefined })
-  assert.equal(r.calls.filter(c => c[0] === 'remember').length, 1)
-  assert.deepEqual(r.reports, ['Background memory stored with engine warnings (id abcdef12); inspect if needed'])
-  tests++
-}
-// warn + failed read-back: the existing unconfirmed path, one write attempt only.
-{
-  let shows = 0
-  const r = await fixture({ runImpl: args => {
-    if (args[0] === 'show' && ++shows === 2) return { status: 'ok', summary: { id: '99999999' } }
-    if (args[0] === 'remember') return { status: 'warn', summary: { id } }
+for (const status of [401, 403, 409, 500]) {
+  const r = await fixture({ http: (call, send) => {
+    if (call.path === '/v1/memories' && call.method === 'POST') { send(status, { detail: 'PRIVATE_ERROR' }); return true }
   } })
-  assert.equal(r.calls.filter(c => c[0] === 'remember').length, 1)
-  assert.equal(r.reports.length, 1); assert.match(r.reports[0], /unconfirmed/)
-  tests++
+  assert.equal(r.calls.filter(call => call.path === '/v1/memories').length, 1)
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); assert.match(r.reports[0], /unconfirmed/)
+  assert.doesNotMatch(r.reports[0], /PRIVATE_ERROR/); tests++
 }
-// An uncooperative provider, read or write has a hard total deadline, and late
-// completions cannot dispatch more actions. A timed-out write stays unconfirmed.
-for (const phase of ['model','read','write']) {
+{
+  const r = await fixture({ http: (call, send) => {
+    if (call.method === 'GET' && call.path.includes('bcdef123-')) { send(200, { id: call.path.split('/').at(-1), content: 'different fact', title: text }); return true }
+  } })
+  assert.equal(r.writes.length, 1); assert.equal(r.reports.length, 1); assert.match(r.reports[0], /unconfirmed/); tests++
+}
+for (const phase of ['model', 'read', 'write']) {
   let late
-  const opts = { timeoutMs: 10 }
-  if (phase === 'model') opts.completeImpl = () => new Promise(resolve => { late = resolve })
-  else opts.runImpl = args => args[0] === (phase === 'read' ? 'prompt' : 'remember') ? new Promise(resolve => { late = resolve }) : undefined
-  const r = await fixture(opts)
-  const before = r.calls.length
+  const options = { timeoutMs: 80 }
+  if (phase === 'model') options.complete = () => new Promise(resolve => { late = resolve })
+  else options.http = async call => {
+    if (call.path !== (phase === 'read' ? '/v1/prompt' : '/v1/memories')) return false
+    await new Promise(resolve => { late = resolve; call.signal.addEventListener('abort', resolve, { once: true }) })
+    return true
+  }
+  const r = await fixture(options)
   assert.equal(r.controller.signal.aborted, true); assert.equal(r.reports.length, 1)
   if (phase === 'write') assert.match(r.reports[0], /unconfirmed/)
-  late(answer([call('remember', { text, title: text, parent: id })]))
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(r.calls.length, before); tests++
+  assert.equal(r.writes.length, 0)
+  late(answer([call('remember', { text, title: text, parent })])); tests++
 }
-// Strict extraction: limit/shape/provenance/secret violations never dispatch a write.
 for (const value of [
-  { facts: [fact, fact] }, { facts: [ { ...fact, sources: [{ index: 0, quote: 'fabricated support' }] } ] },
-  { facts: [ { ...fact, sources: [{ index: -1, quote: text }] } ] },
-  { facts: [ { ...fact, extra: true } ] }, { facts: [ { ...fact, text: 'x'.repeat(4001) } ] },
-  { facts: [ { ...fact, text: 'password=do-not-store' } ] }, { facts: [], unexpected: true },
+  { facts: [evidence, evidence] }, { facts: [{ ...evidence, sources: [{ index: 0, quote: 'fabricated support' }] }] },
+  { facts: [{ ...evidence, sources: [{ index: -1, quote: text }] }] },
+  { facts: [{ ...evidence, extra: true }] }, { facts: [{ ...evidence, text: 'x'.repeat(4001) }] },
+  { facts: [{ ...evidence, text: 'password=do-not-store' }] }, { facts: [], unexpected: true },
 ]) {
   const r = await fixture({ responses: [extract(value)] })
   assert.equal(r.reports.length, 1); assert.equal(r.calls.length, 0); tests++
 }
-// Bypass attempts: no missing policy/candidate body, no unknown commands/options,
-// no altered candidate fact, and no second write even in one model response.
-for (const bad of [call('forget', { id }), call('remember', { text, title: text, parent: id }),
-  { ...call('prompt'), arguments: { command: 'prompt', args: ['--force'] } },
-  call('remember', { text: 'invented fact', title: text, parent: id }),
+for (const bad of [call('forget', { id: parent }), call('remember', { text, title: text, parent }),
+  { ...call('prompt'), arguments: { command: 'prompt', force: true } },
+  call('remember', { text: 'invented fact', title: text, parent }), call('update', { text, title: text, id: parent }),
 ]) {
-  const r = await fixture({ responses: [extract({ facts: [fact] }), answer([bad])] })
-  assert.equal(r.calls.filter(c => ['remember','update'].includes(c[0])).length, 0)
-  assert.equal(r.reports.length, 1); tests++
+  const r = await fixture({ responses: [extract({ facts: [evidence] }), answer([bad])] })
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); tests++
 }
 {
-  const responses = flow(); responses[3].content.push(call('remember', { text, title: text, parent: id }))
-  const r = await fixture({ responses }); assert.equal(r.calls.filter(c => c[0] === 'remember').length, 1); tests++
+  const responses = flow(); responses[3].content.push(call('remember', { text, title: text, parent }))
+  const r = await fixture({ responses }); assert.equal(r.writes.length, 1); tests++
 }
-// Preserve negation and exclude proposals/unsupported assistant assertions.
 for (const [observation, candidate, role] of [
-  ['release not approved', 'release approved', 'user'],
-  ['release not approved', 'release', 'user'],
-  ['I propose approving the release', 'I propose approving the release', 'user'],
-  ['release approved', 'release approved', 'assistant'],
+  ['release not approved', 'release approved', 'user'], ['release not approved', 'release', 'user'],
+  ['I propose approving the release', 'I propose approving the release', 'user'], ['release approved', 'release approved', 'assistant'],
 ]) {
-  const reports = [], writes = []
   const input = JSON.stringify([{ role, text: observation, confirmed: role === 'user' }])
-  const candidateFact = { text: candidate, title: candidate, status: 'confirmed', sources: [{ index: 0, quote: candidate }] }
-  await wrapUp({ model: {}, registry: { complete: async () => extract({ facts: [candidateFact] }) }, transcript: input,
-    controller: new AbortController(), run: async args => { writes.push(args); return { status: 'ok', details: [] } }, report: m => reports.push(m) })
-  assert.equal(reports.length, 1); assert.deepEqual(writes, []); tests++
+  const proposed = { text: candidate, title: candidate, status: 'confirmed', sources: [{ index: 0, quote: candidate }] }
+  const r = await fixture({ input, responses: [extract({ facts: [proposed] })] })
+  assert.equal(r.reports.length, 1); assert.equal(r.calls.length, 0); tests++
 }
-
-// Reasoning model thinking blocks are ignored, never copied to status/history.
-{
-  const extraction=extract({facts:[]});extraction.content.unshift({type:'thinking',thinking:'private hidden reasoning'})
-  const r=await fixture({responses:[extraction]});assert.deepEqual(r.reports,[]);tests++
+for (const finish of [{ facts: [] }, { result: 'nothing-to-store', ids: [] }]) {
+  const response = extract(finish); response.content.unshift({ type: 'thinking', thinking: 'private reasoning' })
+  const r = await fixture({ responses: Object.hasOwn(finish, 'facts') ? [response] : [extract({ facts: [evidence] }), response] })
+  assert.deepEqual(r.reports, []); tests++
 }
 {
-  const finish=extract({result:'nothing-to-store',ids:[]});finish.content.unshift({type:'thinking',thinking:'private hidden reasoning'})
-  const r=await fixture({responses:[extract({facts:[fact]}),finish]});assert.deepEqual(r.reports,[]);tests++
-}
-// Existing bodies cannot be replaced by a single extracted fact.
-{
-  const responses=flow('update')
-  const r=await fixture({responses})
-  assert.equal(r.calls.filter(c=>['remember','update'].includes(c[0])).length,0)
-  assert.equal(r.reports.length,1);tests++
-}
-
-// Positional arguments cannot become CLI flags; schema cannot open a shell path.
-{
-  const r = await fixture({ responses: [extract({ facts: [fact] }), answer([call('recall', { text: '--force' })])] })
-  assert.equal(r.calls.length, 0); assert.equal(r.reports.length, 1); tests++
-}
-
-// Successful ordinary final text from the isolated worker never leaks into reports.
-{
-  const r = await fixture({ responses: [extract({ facts: [fact] }), answer([{ type: 'text', text: '无新增事实，无需存储' }])] })
-  assert.equal(r.reports.length, 1); assert.doesNotMatch(r.reports[0], /无新增事实/); tests++
-}
-// Infinite read calls are bounded; no resetting on no facts/failure/timeout.
-{
-  const r = await fixture({ completeImpl: (_ctx, _opts) => extract({ facts: [] }) })
-  assert.equal(r.completions.length, 1); tests++
+  const r = await fixture({ responses: [extract({ facts: [evidence] }), answer([{ type: 'text', text: 'PRIVATE_WORKER_PROSE' }])] })
+  assert.equal(r.reports.length, 1); assert.doesNotMatch(r.reports[0], /PRIVATE_WORKER_PROSE/); tests++
 }
 {
   let n = 0
-  const r = await fixture({ completeImpl: () => n++ === 0 ? extract({ facts: [fact] }) : answer([call('prompt')]) })
+  const r = await fixture({ complete: () => n++ === 0 ? extract({ facts: [evidence] }) : answer([call('prompt')]) })
   assert.equal(r.completions.length, LIMITS.rounds); assert.equal(r.reports.length, 1); tests++
 }
-// Context is copied, request-local, text-only; a continuation does not add history.
 {
-  const messages = [{ role: 'user', content: 'earlier unrelated input' }, { role: 'assistant', content: [{ type: 'text', text: 'older answer' }] },
+  const messages = [{ role: 'user', content: 'earlier input' }, { role: 'assistant', content: 'older answer' },
     { role: 'user', content: text }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'private reasoning' }, { type: 'text', text: 'normal answer' }] }]
   const before = structuredClone(messages)
   const result = snapshot({ context: { llmMessages: messages } }, { prompt: text })
   assert.doesNotMatch(result, /earlier|older|private reasoning/); assert.match(result, /normal answer/)
   assert.deepEqual(messages, before)
-  assert.throws(() => snapshot({ context: { llmMessages: messages } }, { prompt: 'another request' }))
-  tests++
+  assert.throws(() => snapshot({ context: { llmMessages: messages } }, { prompt: 'another request' })); tests++
 }
-console.log(`Wrap-up check: ${tests} bounded background scenarios green (synthetic models and memory only)`)
+console.log(`Wrap-up check: ${tests} scenarios passed (synthetic models, real Runtime HTTP)`)

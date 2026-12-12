@@ -1,30 +1,40 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { recallText, storeText } from '../lib/memory.js'
+import { recallText, RULES, STORE_GUIDE } from '../lib/memory.js'
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'))
 assert.equal(pkg.name, '@rsrsai/pi')
+assert.equal(lock.name, pkg.name)
+assert.equal(lock.version, pkg.version)
+assert.equal(lock.packages[''].name, pkg.name)
+assert.equal(lock.packages[''].version, pkg.version)
 assert.deepEqual(pkg.pi.extensions, ['./lib/index.js'])
-assert.match(recallText({ status: 'ok', details: [{ id: '12345678', title: 'A saved project fact', score: 0.8 }] }), /rsrs --client-only show <id> --json/)
-assert.match(storeText({ status: 'pending' }).text, /rsrs --client-only show <candidate-id> --json/)
-const [packed] = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--dry-run', '--ignore-scripts', '--json'], { encoding: 'utf8' }))
+const recalled = recallText({ hits: [{ memory: { id: '12345678', title: 'A saved project fact' }, score: 0.8 }] })
+assert.match(recalled, /respire_memory_show/)
+assert.match(STORE_GUIDE, /respire_memory_receipt/)
+for (const text of [RULES, STORE_GUIDE, recalled, readFileSync('README.md', 'utf8'), readFileSync('README.zh-CN.md', 'utf8')]) {
+  assert.doesNotMatch(text, /\brsrs(?:[ \t]+|\.exe\b|\.cmd\b)|--client-only|--respire-rsrs/i, 'Prompts and docs must use Runtime tools')
+}
+const [packed] = JSON.parse(execSync('npm pack --dry-run --ignore-scripts --json', { encoding: 'utf8' }))
 const files = packed.files.map(file => file.path)
-assert.deepEqual(files.sort(), ['LICENSE', 'README.md', 'README.zh-CN.md', 'lib/index.js', 'lib/memory.js', 'lib/rsrs.js', 'lib/wrap-up.js', 'package.json'].sort())
+assert.deepEqual(files.sort(), ['LICENSE', 'README.md', 'README.zh-CN.md', 'lib/index.js', 'lib/memory.js', 'lib/respire-runtime-client.mjs', 'lib/runtime.js', 'lib/tools.js', 'lib/wrap-up.js', 'package.json'].sort())
 
 const { loadExtensions } = await import(new URL('./core/extensions/loader.js', import.meta.resolve('@earendil-works/pi-coding-agent')))
 const loaded = await loadExtensions([resolve(pkg.pi.extensions[0])], process.cwd())
 assert.deepEqual(loaded.errors, [])
 assert.equal(loaded.extensions.length, 1)
-const { handlers } = loaded.extensions[0]
+const { handlers, tools } = loaded.extensions[0]
+assert.deepEqual([...tools.keys()].sort(), ['prompt', 'agent_config', 'taxonomy', 'tree', 'recall', 'candidates', 'show', 'receipt', 'remember', 'merge', 'update', 'attach', 'forget'].map(name => `respire_memory_${name}`).sort())
 for (const name of ['tool_call', 'input', 'context', 'before_agent_start', 'agent_settled', 'agent_before_settle', 'session_before_switch', 'session_switch', 'session_shutdown']) {
   assert.equal(handlers.get(name)?.length, 1, `Missing Pi handler: ${name}`)
 }
 const event = { messageType: 'user', systemPromptOptions: { sections: { existing: 'preserved' } } }
 await handlers.get('before_agent_start')[0](event, {})
 assert.equal(event.systemPromptOptions.sections.existing, 'preserved')
-assert.match(event.systemPromptOptions.sections.respire, /rsrs --client-only/)
+assert.equal(event.systemPromptOptions.sections.respire, RULES)
 assert.equal(await handlers.get('input')[0]({ source: 'interactive', text: '/nomem check' }, {}), undefined)
 assert.equal(handlers.has('agent_before_settle'), true)
 const input = { source: 'interactive', text: 'password=redacted', images: [{ type: 'image', data: 'unchanged', mimeType: 'image/png' }] }
