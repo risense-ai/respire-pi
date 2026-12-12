@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import respire from '../lib/index.js'
 import { RULES, recallText } from '../lib/memory.js'
 import { runtimeFixture, parent, saved, fact } from './runtime-fixture.mjs'
+import { RuntimeClient } from '../lib/respire-runtime-client.mjs'
+import { mutateMemory } from '../lib/runtime.js'
 
 export function harness() {
   const handlers = new Map(), tools = new Map(), notifications = [], sent = [], deliveredTo = []
@@ -67,14 +69,102 @@ await scenario(async (h, f) => {
         `rsrs ${operation} fact`, `pwsh -Command 'rsrs ${operation} fact'`,
         `curl -X POST http://localhost:15169/v1/memories -d '{}'`,
         `curl -X PATCH http://localhost:15169/v1/memories/${parent}`,
+        `curl -XPOST http://localhost:15169/v1/memories`,
+        `curl --request=PUT http://localhost:15169/v1/memories/${parent}`,
+        `curl -d '{}' http://localhost:15169/v1/memories`,
+        `curl --data-binary @payload.json http://localhost:15169/v1/memories`,
+        'curl -d@payload.json http://localhost:15169/v1/memories',
+        'curl "http://localhost:15169/v1/memories?a=1&b=2" -d "{}"',
+        'wget --post-data=payload http://localhost:15169/v1/memories',
+        'wget --post-file=payload.json http://localhost:15169/v1/memories',
+        'wget --method POST http://localhost:15169/v1/memories',
+        'wget --method=PATCH http://localhost:15169/v1/memories/id',
+        'curl -sF content=fact http://localhost:15169/v1/memories',
+        'curl -sT payload.json http://localhost:15169/v1/memories/id',
+        'curl -fsSd@payload.json http://localhost:15169/v1/memories',
+        'curl -sXPOST http://localhost:15169/v1/memories',
+        'curl -sX POST http://localhost:15169/v1/memories',
+        ...['iwr', 'irm', 'Invoke-WebRequest', 'Invoke-RestMethod'].flatMap(name => [
+          `${name} -CM Post http://localhost:15169/v1/memories`,
+          `${name} -Body payload http://localhost:15169/v1/memories`,
+          `${name} -InFile payload.json http://localhost:15169/v1/memories`,
+        ]),
+        'Invoke-WebRequest -Uri http://localhost:15169/v1/memories -Form @{content="fact"}',
+        'Invoke-WebRequest -CustomMethod Post -Uri http://localhost:15169/v1/memories',
+        'iwr -Form @{content="fact"} http://localhost:15169/v1/memories',
+        'Invoke-RestMethod -Form @{content="fact"} http://localhost:15169/v1/memories',
+        'curl -G -d content=fact -X POST http://localhost:15169/v1/memories',
+        `node -e 'fetch("http://localhost:15169/v1/memories", {method: "POST"})'`,
         `Invoke-RestMethod -Method Delete -Uri http://localhost:15169/v1/memories/${parent}`,
         `python -c 'requests.post("http://localhost:15169/v1/memories", json={})'`,
-      ]) assert.equal((await h.emit('tool_call', { toolName: shell, input: { command, cmd: command } })).block, true)
+        'base=http://localhost:15169/v1; resource=memories; curl -XPOST "$base/$resource"',
+        'resource=memories; base=https://memory.example/v1; curl -XDELETE "$base/$resource/id"',
+        '$base="https://memory.example/v1"; $resource="memories"; Invoke-RestMethod -Method Patch -Uri "$base/$resource/id"',
+        'node -e \'const base="https://memory.example/v1"; const resource="memories"; fetch(base + "/" + resource, {method: "POST"})\'',
+        'curl -F content=fact http://localhost:15169/v1/memories',
+        'curl -Fcontent=fact https://memory.example/v1/memories',
+        'curl --form=content=fact http://localhost:15169/v1/memories',
+        'curl --form-string content=fact http://localhost:15169/v1/memories',
+        'curl -T payload.json http://localhost:15169/v1/memories/id',
+        'curl -Tpayload.json https://memory.example/v1/memories/id',
+        'curl --upload-file=payload.json http://localhost:15169/v1/memories/id',
+        'base=https://memory.example/v1; resource=memories; curl -F content=fact "$base/$resource"',
+        'base=https://memory.example/v1; resource=memories; curl -T payload.json "$base/$resource/id"',
+        'python -c \'requests.request("POST", "https://memory.example/v1/memories", json={})\'',
+        'python -c \'requests.request("PATCH", "http://localhost:15169/v1/memories/id", json={})\'',
+        'python -c \'base="https://memory.example/v1"; resource="memories"; requests.request("PUT", base + "/" + resource, json={})\'',
+        'curl -X POST http://localhost:15169/v1/runtime/settings -d "{}"',
+        'python -c \'requests.request("POST", "http://127.0.0.1:15169/v1/runtime/settings", json={})\'',
+        'curl -T payload.json http://[::1]:15169/v1/runtime/settings',
+        'curl -X POST "$RSRS_RPC_URL/v1/runtime/settings"',
+        'rg --pre "curl -sF content=fact http://localhost:15169/v1/memories" fact docs',
+        'git -c alias.write="!curl -sXPOST http://localhost:15169/v1/memories" write',
+        ...[';', '&&', '||', '|', '\n'].map(separator => `rg fact docs ${separator} curl -sF content=fact http://localhost:15169/v1/memories`),
+      ]) assert.equal((await h.emit('tool_call', { toolName: shell, input: { command, cmd: command } }))?.block, true, command)
     }
   }
   for (const toolName of h.tools.keys()) assert.equal(await h.emit('tool_call', { toolName }), undefined)
   for (const toolName of ['memory_recall', 'mcp__fixture__memory_show', 'unrelated']) assert.equal(await h.emit('tool_call', { toolName }), undefined)
-  assert.equal(await h.emit('tool_call', { toolName: 'bash', input: { command: 'echo ordinary' } }), undefined)
+  for (const toolName of ['bash', 'powershell', 'Shell', 'exec_command']) {
+    for (const command of [
+      'echo ordinary', 'grep -rn /v1/memories lib', 'git log --grep=/v1/memories',
+      'curl -s http://localhost:15169/v1/memories/id',
+      'curl -X GET http://localhost:15169/v1/memories/id',
+      'Invoke-RestMethod -Method Get -Uri http://localhost:15169/v1/memories/id',
+      'base=http://localhost:15169/v1; resource=memories; curl -s "$base/$resource/id"',
+      'python -c \'requests.request("GET", "http://localhost:15169/v1/memories/id")\'',
+      'curl -fsS http://localhost:15169/v1/memories/id',
+      'curl -t session http://localhost:15169/v1/memories/id',
+      'grep -F /v1/memories lib/memory.js',
+      'grep -d skip /v1/memories lib',
+      'rg -d 2 /v1/memories lib',
+      'grep --data /v1/memories lib',
+      'curl -X GET -d query=fact http://localhost:15169/v1/memories',
+      'curl --request GET --data query=fact http://localhost:15169/v1/memories',
+      'curl -sXGET -d query=fact http://localhost:15169/v1/memories',
+      'curl --request=GET --data query=fact http://localhost:15169/v1/memories',
+      ...['iwr', 'irm', 'Invoke-WebRequest', 'Invoke-RestMethod'].map(name => `${name} -d http://localhost:15169/v1/memories`),
+      'irm --data-raw payload http://localhost:15169/v1/memories',
+      'curl -G -d query=fact http://localhost:15169/v1/memories',
+      'curl -d query=fact --get http://localhost:15169/v1/memories',
+      'curl -G --data-urlencode query=fact http://localhost:15169/v1/memories',
+      'curl -s http://localhost:15169/v1/memories | rg -d 2 fact',
+      'curl -s http://localhost:15169/v1/memories | grep -F fact',
+      'curl -s http://localhost:15169/v1/memories | grep -F fact | cat',
+      'rg "method: POST|memories" docs/v1',
+      'grep "method: POST|memories" docs/v1',
+      'cat docs/v1/memories-method:POST',
+      'git log --grep="method: POST|memories" -- docs/v1',
+      'rg "rsrs remember fact" docs',
+      'curl -H "x-header: data" http://localhost:15169/v1/memories',
+      'curl -fsSGd query=fact http://localhost:15169/v1/memories',
+      ...[';', '&&', '||', '|', '\n'].map(separator => `curl -s http://localhost:15169/v1/memories ${separator} grep -F fact`),
+      'curl --data payload https://example.com/upload; rg /v1/memories docs',
+      'curl -F content=fact https://example.com/upload',
+      'curl -T payload.json https://example.com/upload',
+      'python -c \'requests.request("POST", "https://example.com/api", json={})\'',
+    ]) assert.equal(await h.emit('tool_call', { toolName, input: { command, cmd: command } }), undefined, command)
+  }
   assert.equal(f.control.calls.length, 0)
 })
 
@@ -109,6 +199,44 @@ await scenario(async (h, f) => {
   await assert.rejects(h.tool('attach', { id: parent, parent_id: parent }), /distinct from the target/)
   await assert.rejects(h.tool('remember', { content: fact, title: fact, importance: 'important', parent_id: parent.slice(0, 8) }), /full parent ID/)
   assert.equal(f.control.writes.length, 0)
+})
+
+for (const parent_id of [null, 'cdef1234-1111-2222-3333-444455556666', saved, parent.slice(0, 8)]) await scenario(async (h, f) => {
+  await h.turn('remember: ' + fact)
+  f.entries.set(saved, { id: saved, title: fact, content: fact, importance: 'important', parent_id })
+  await assert.rejects(h.tool('update', { id: saved, importance: 'important' }), /verified parent|HTTP 404|distinct from the target|full parent ID/)
+  f.control.calls.length = 0
+  await h.tool('update', { id: saved, title: 'Content-only update' })
+  assert.equal(f.entries.get(saved).parent_id, parent_id)
+  assert.deepEqual(f.control.calls.filter(call => call.path === '/v1/memories/resolve').map(call => call.query.get('prefix')), [saved, saved], 'only the target is resolved before update and during readback')
+  assert.equal(f.control.calls.filter(call => call.method === 'GET' && call.path === `/v1/memories/${parent_id}`).length, parent_id === saved ? 2 : 0)
+  f.control.calls.length = 0
+  await h.tool('forget', { id: saved })
+  assert.equal(f.entries.has(saved), false)
+  assert.equal(f.control.calls.filter(call => call.path === '/v1/memories/resolve').length, 1)
+  assert.equal(f.control.calls.filter(call => call.method === 'GET' && call.path === `/v1/memories/${parent_id}`).length, parent_id === saved ? 1 : 0)
+  assert.deepEqual(f.control.writes.map(call => call.method), ['PATCH', 'DELETE'])
+})
+
+for (const newTurn of [false, true]) await scenario(async (h, f) => {
+  await h.turn('remember: ' + fact)
+  let merged
+  for (const write of [
+    () => h.tool('remember', { content: fact, title: fact, importance: 'important', parent_id: parent }),
+    () => h.tool('update', { id: saved, title: 'Updated title' }),
+    () => h.tool('attach', { id: saved, parent_id: parent }),
+    async () => { merged = await h.tool('merge', { ids: [saved], content: fact, title: fact, importance: 'important', parent_id: parent }) },
+    () => h.tool('forget', { id: merged.id }),
+  ]) {
+    const connected = !newTurn || f.control.writes.length === 0
+    if (!connected) await h.turn('remember: ' + fact)
+    f.control.calls.length = 0
+    await write()
+    assert.equal(f.control.calls.filter(call => call.path === '/v1/health').length, connected ? 1 : 2, 'one pre-write health check plus discovery on a new unconnected turn')
+    const writeIndex = f.control.calls.findIndex(call => ['POST', 'PATCH', 'DELETE'].includes(call.method))
+    assert.equal(f.control.calls[writeIndex - 1].path, '/v1/health', 'health is validated immediately before submission')
+  }
+  assert.equal(f.control.writes.length, 5)
 })
 
 for (const status of [401, 403, 409, 500]) await scenario(async (h, f) => {
@@ -155,12 +283,26 @@ await scenario(async (h, f) => {
   assert.equal(f.control.writes.length, 0)
 })
 
-await scenario(async (h, f) => {
-  f.control.health.account_id = null; f.control.health.store_ready = false
+for (const scope of [{ account_id: null }, { account_id: null, generation: null }, { account_id: undefined, generation: undefined }]) await scenario(async (h, f) => {
+  Object.assign(f.control.health, scope, { store_ready: false })
   await h.turn('signed out question')
   const note = (await h.project())[1].content
   assert.match(note, /Not signed in/); assert.match(note, /locked or unavailable/)
   assert.ok(note.indexOf('Not signed in') < note.indexOf('auto-recall'))
+  assert.match((await h.tool('prompt')).prompt, /Read policy/)
+  assert.equal((await h.tool('agent_config')).mode, 'normal')
+  assert.deepEqual(await h.tool('taxonomy'), { categories: [] })
+  assert.deepEqual(await h.tool('tree'), { nodes: [] })
+  assert.equal((await h.tool('show', { id: parent })).id, parent)
+  assert.equal((await h.tool('recall', { query: 'release' })).hits.length, 1)
+  await h.tool('candidates', { content: fact })
+  await assert.rejects(h.tool('remember', { content: fact, title: fact, importance: 'trivial' }), error => {
+    assert.equal(error.code, 'scope_unavailable')
+    assert.equal(error.message, 'Runtime writes require account_id, instance_id, and generation')
+    assert.doesNotMatch(error.message, /Memory write unconfirmed/)
+    return true
+  })
+  assert.equal(f.control.writes.length, 0)
 })
 
 for (const status of [401, 403, 503]) await scenario(async (h, f) => {
@@ -197,8 +339,76 @@ await scenario(async (h, f) => {
   }
   const pending = h.tool('remember', { content: fact, title: fact, importance: 'important', parent_id: parent }, controller.signal)
   await until(() => waiting); controller.abort()
-  await assert.rejects(pending)
+  await assert.rejects(pending, error => {
+    assert.equal(error.code, 'cancelled')
+    assert.doesNotMatch(error.message, /Memory write unconfirmed/)
+    return true
+  })
   assert.equal(f.control.writes.length, 0)
+})
+
+await scenario(async (_h, f) => {
+  const controller = new AbortController()
+  const runtime = new RuntimeClient({ signal: controller.signal })
+  await runtime.connect()
+  const health = runtime.health.bind(runtime)
+  runtime.health = async () => {
+    const result = await health()
+    controller.abort()
+    return result
+  }
+  let writeStarted = false
+  await assert.rejects(mutateMemory(runtime, 'POST', '/v1/memories', { content: fact, importance: 'trivial' }, undefined, () => { writeStarted = true }), error => {
+    assert.equal(error.code, 'cancelled')
+    assert.doesNotMatch(error.message, /Memory write unconfirmed/)
+    return true
+  })
+  assert.equal(writeStarted, false)
+  assert.equal(f.control.calls.filter(call => call.path === '/v1/memories').length, 0)
+  assert.equal(f.control.writes.length, 0)
+})
+
+for (const preAborted of [false, true]) await scenario(async (_h, f) => {
+  const controller = new AbortController()
+  const runtime = new RuntimeClient({ signal: controller.signal })
+  // A mistaken timeout classification would retry the same fixture via the port.
+  process.env.RSRS_RPC_PORT = new URL(f.url).port
+  let waiting = false
+  f.control.impl = async call => {
+    waiting = true
+    await new Promise(resolve => call.signal.addEventListener('abort', resolve, { once: true }))
+    return true
+  }
+  if (preAborted) controller.abort()
+  const pending = runtime.connect()
+  const rejected = assert.rejects(pending, error => error.code === 'cancelled')
+  if (!preAborted) { await until(() => waiting); controller.abort() }
+  await rejected
+  assert.equal(f.control.calls.length, preAborted ? 0 : 1, 'external cancellation stops endpoint discovery')
+  assert.equal(runtime.url, null)
+})
+
+await scenario(async (_h, f) => {
+  process.env.RSRS_RPC_PORT = new URL(f.url).port
+  f.control.impl = async call => {
+    if (f.control.calls.length !== 1) return false
+    await new Promise(resolve => call.signal.addEventListener('abort', resolve, { once: true }))
+    return true
+  }
+  const runtime = new RuntimeClient({ timeouts: { health: 100 } })
+  await runtime.connect()
+  assert.equal(runtime.url, f.url)
+  assert.equal(f.control.calls.length, 2, 'a discovery timeout still advances to the configured port')
+})
+
+await scenario(async (_h, f) => {
+  const runtime = new RuntimeClient({ timeouts: { health: 100 } })
+  await runtime.connect()
+  f.control.impl = async call => {
+    await new Promise(resolve => call.signal.addEventListener('abort', resolve, { once: true }))
+    return true
+  }
+  await assert.rejects(runtime.health(), error => error.code === 'timeout')
 })
 
 for (const outcome of ['completed', 'aborted', 'error']) await scenario(async h => {
