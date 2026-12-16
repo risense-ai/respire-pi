@@ -34,7 +34,7 @@ async function fixture({ responses = flow(), http, complete, timeoutMs = 3000, i
   assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1); assert.equal(r.completions.length, 4)
   const payload = r.writes[0].payload
   assert.equal(payload.content, text); assert.equal(payload.title, text); assert.equal(payload.parent_id, parent)
-  assert.equal(payload.memory_contract, 1)
+  assert.equal(payload.memory_contract, undefined)
   assert.ok(r.calls.find(call => call.path === '/v1/agent-config'))
   assert.equal(r.calls.filter(call => call.method === 'PATCH' || call.method === 'DELETE').length, 0)
   assert.equal(r.calls.some(call => call.path === '/v1/memories' && call.method === 'GET'), false)
@@ -159,5 +159,12 @@ for (const finish of [{ facts: [] }, { result: 'nothing-to-store', ids: [] }]) {
   assert.doesNotMatch(result, /earlier|older|private reasoning/); assert.match(result, /normal answer/)
   assert.deepEqual(messages, before)
   assert.throws(() => snapshot({ context: { llmMessages: messages } }, { prompt: 'another request' })); tests++
+  const withCustom = [
+    ...messages,
+    { role: 'custom', customType: 'respire-context', content: '【respire · recall】injected' },
+    { role: 'assistant', content: [{ type: 'text', text: 'confirmed after custom context' }] },
+  ]
+  const customSnap = snapshot({ context: { contextMessages: withCustom, llmMessages: [...messages, { role: 'user', content: 'shadowed' }] } }, { prompt: text })
+  assert.match(customSnap, /confirmed after custom context/); tests++
 }
 console.log(`Wrap-up check: ${tests} scenarios passed (synthetic models, real Runtime HTTP)`)

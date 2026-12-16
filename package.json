@@ -1,6 +1,6 @@
 {
   "name": "@rsrsai/pi",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Native Respire memory extension for Pi coding agent",
   "type": "module",
   "license": "MIT",

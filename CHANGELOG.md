@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.17
+
+- Migrate `@rsrsai/pi` off `rsrs` CLI subprocesses to direct Runtime `/v1/*` HTTP endpoints and native `respire_memory_*` tools.
+- Omit `memory_contract: 1` when no extended metadata fields are supplied so standard writes succeed under default Runtime settings.
+- Keep `DELETE /v1/memories/{id}` bodies empty (`undefined`) instead of injecting `{ expected_scope }`, avoiding HTTP 413 rejections from Runtime.
+- Prefer `event.context.contextMessages` over `llmMessages` in `snapshot()` so injected `respire-context` custom messages do not shadow the user prompt during background wrap-up.
+
 ## 0.1.16
 
 - Migrate the documented engine install entry from the deprecated `@rsrsai/cli` package to `rsrs-cli` in both READMEs and the runtime status hint; the `rsrs` command name and the `@rsrsai/pi` plugin package are unchanged.
