@@ -61,17 +61,20 @@ export async function runtimeFixture() {
       }
       const target = decodeURIComponent(path.split('/').at(-1))
       if (method === 'GET' && entries.has(target)) return send(200, entries.get(target))
-      if (['POST', 'PATCH', 'DELETE'].includes(method)) {
+      if (method === 'DELETE') {
+        assert.equal(payload, undefined)
+        if (!entries.has(target)) return send(404, {})
+        entries.delete(target); control.writes.push(call); return send(204)
+      }
+      if (['POST', 'PATCH'].includes(method)) {
         assert.deepEqual(payload.expected_scope, { account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1 })
         assert.ok(payload.operation_id)
         let memory
         if (path === '/v1/memories' || path === '/v1/memories/merge') {
-          assert.equal(payload.memory_contract, 1)
+          assert.equal(payload.memory_contract, undefined)
           memory = { ...payload, id: control.writes.length ? randomUUID() : saved }
         } else if (method === 'PATCH' && entries.has(target)) memory = { ...entries.get(target), ...payload }
-        else if (method === 'DELETE' && entries.has(target)) {
-          entries.delete(target); control.writes.push(call); return send(204)
-        } else return send(404, {})
+        else return send(404, {})
         entries.set(memory.id, memory)
         control.writes.push(call)
         control.receipts.set(payload.operation_id, { operation_id: payload.operation_id, outcome: 'committed', memory_id: memory.id, committed_at: new Date().toISOString() })
