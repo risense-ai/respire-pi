@@ -27,7 +27,7 @@ const loaded = await loadExtensions([resolve(pkg.pi.extensions[0])], process.cwd
 assert.deepEqual(loaded.errors, [])
 assert.equal(loaded.extensions.length, 1)
 const { handlers, tools } = loaded.extensions[0]
-assert.deepEqual([...tools.keys()].sort(), ['prompt', 'agent_config', 'taxonomy', 'tree', 'recall', 'candidates', 'show', 'receipt', 'remember', 'merge', 'update', 'attach', 'forget'].map(name => `respire_memory_${name}`).sort())
+assert.deepEqual([...tools.keys()].sort(), ['prompt', 'agent_config', 'taxonomy', 'tree', 'recall', 'candidates', 'show', 'chain', 'diary', 'diary_search', 'diary_fragment', 'query_log_mark', 'receipt', 'remember', 'merge', 'update', 'attach', 'forget'].map(name => `respire_memory_${name}`).sort())
 for (const name of ['tool_call', 'input', 'context', 'before_agent_start', 'agent_settled', 'agent_before_settle', 'session_before_switch', 'session_switch', 'session_shutdown']) {
   assert.equal(handlers.get(name)?.length, 1, `Missing Pi handler: ${name}`)
 }

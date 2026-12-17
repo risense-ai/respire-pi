@@ -423,4 +423,53 @@ for (const outcome of ['completed', 'aborted', 'error']) await scenario(async h 
 
 assert.throws(() => recallText({ hits: 'invalid' }))
 assert.equal(recallText({ hits: [] }), '')
+
+await scenario(async (h, f) => {
+  const hit1 = '55555555-5555-4555-8555-555555555555'
+  const req1 = '66666666-6666-4666-8666-666666666666'
+  const req2 = '77777777-7777-4777-8777-777777777777'
+  const hit2 = '88888888-8888-4888-8888-888888888888'
+  let recallCount = 0, bodyText = 'existing body'
+  f.control.impl = (call, send) => {
+    if (call.path === '/v1/memories/recall') {
+      recallCount++
+      send(200, recallCount === 1
+        ? { request_id: req1, hits: [{ memory: { id: hit1, title: 'first' }, score: 0.9 }] }
+        : { request_id: req2, hits: [{ memory: { id: hit2, title: 'second' }, score: 0.9 }] })
+      return true
+    }
+    if (call.path.startsWith('/v1/memories/resolve')) { send(200, { id: hit1 }); return true }
+    if (call.path === `/v1/memories/${hit1}` && call.method === 'GET') {
+      send(200, { id: hit1, content: bodyText, title: 'first', importance: 'important', parent_id: parent }); return true
+    }
+    if (call.path === `/v1/memories/${hit1}/chain`) { send(200, { root: hit1, nodes: [] }); return true }
+    if (call.path.startsWith('/v1/diary/search')) { send(200, { fragments: [] }); return true }
+    if (call.path.startsWith('/v1/diary/fragment')) { send(200, { fragment: { id: 'f1' } }); return true }
+    if (call.path.startsWith('/v1/diary')) { send(200, { date: '2026-12-18', entries: [] }); return true }
+    if (call.path === '/v1/query-log/mark') { send(200, { ok: true }); return true }
+    if (call.path === '/v1/memories' && call.method === 'POST' && !call.payload?.exact_revision) {
+      send(422, { code: 'candidate_review_required', detail: 'review candidates' }); return true
+    }
+    if (call.path === `/v1/memories/${hit1}` && call.method === 'PATCH') {
+      bodyText = call.payload.content
+      send(200, { id: hit1, content: bodyText, title: 'first', importance: 'important', parent_id: parent }); return true
+    }
+  }
+  await h.turn('first query')
+  await h.turn('second query')
+  await h.tool('chain', { id: hit1, depth: 3 })
+  await h.tool('diary', { date: '2026-12-18' })
+  await h.tool('diary_search', { query: 'pi' })
+  await h.tool('diary_fragment', { source_id: 's1', fragment_id: 'f1' })
+  await h.tool('query_log_mark', { request_id: 'last', ids: [hit1.slice(0, 8)], good: true })
+  const markCall = f.control.calls.find(c => c.path === '/v1/query-log/mark')
+  assert.equal(markCall.payload.request_id, req1)
+  assert.deepEqual(markCall.payload.ids, [hit1])
+  assert.equal(markCall.payload.source, 'model')
+  await assert.rejects(h.tool('remember', { content: fact, title: fact, importance: 'trivial' }), e => e.code === 'candidate_review_required' && e.status === 422)
+  await h.tool('update', { id: hit1, content: 'updated', expected_revision: 'rev-1' })
+  const patchCall = f.control.calls.find(c => c.path === `/v1/memories/${hit1}` && c.method === 'PATCH')
+  assert.equal(patchCall.payload.expected_revision, 'rev-1')
+})
+
 console.log(`Behavior check: ${groups} scenario groups passed (real Runtime HTTP, foreground tools, write guards, lifecycle)`)
