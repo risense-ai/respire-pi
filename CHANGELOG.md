@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.18
+
+- Slice background wrap-up turns using `ctx.sessionManager.getLeafId()` + `event.context.contextEntries` (falling back to strict prompt matching for queued `steer`/`followUp` inputs), eliminating `Background memory context unavailable` caused by dead `event.messageType` checks or prompt rewriting.
+- Differentiate background wrap-up skip warnings for turns exceeding `24,000` chars (`context too large`) or containing sensitive data (`sensitive context`).
+
 ## 0.1.17
 
 - Migrate `@rsrsai/pi` off `rsrs` CLI subprocesses to direct Runtime `/v1/*` HTTP endpoints and native `respire_memory_*` tools.

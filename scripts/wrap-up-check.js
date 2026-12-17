@@ -167,4 +167,34 @@ for (const finish of [{ facts: [] }, { result: 'nothing-to-store', ids: [] }]) {
   const customSnap = snapshot({ context: { contextMessages: withCustom, llmMessages: [...messages, { role: 'user', content: 'shadowed' }] } }, { prompt: text })
   assert.match(customSnap, /confirmed after custom context/); tests++
 }
+{
+  const contextEntries = [
+    { sourceEntry: { id: 'leaf-1' }, messages: [{ role: 'user', content: 'old turn' }, { role: 'assistant', content: 'old reply' }] },
+    { sourceEntry: { id: 'leaf-2' }, messages: [{ role: 'user', content: 'expanded/rewritten prompt' }] },
+    { sourceEntry: { id: 'leaf-3' }, messages: [{ role: 'assistant', content: [{ type: 'text', text: 'new turn reply' }] }] },
+  ]
+  const anchored = snapshot({ context: { contextEntries } }, { prompt: 'raw input', startLeafId: 'leaf-1' })
+  assert.doesNotMatch(anchored, /old turn|old reply/); assert.match(anchored, /expanded\/rewritten prompt/); assert.match(anchored, /new turn reply/); tests++
+  const fresh = snapshot({ context: { contextEntries } }, { prompt: 'raw input', startLeafId: null })
+  assert.match(fresh, /old turn/); assert.match(fresh, /new turn reply/); tests++
+  const queued = snapshot({
+    context: {
+      contextEntries: [
+        { sourceEntry: { id: 'leaf-1' }, messages: [{ role: 'user', content: 'old turn' }] },
+        { sourceEntry: { id: 'leaf-2' }, messages: [{ role: 'assistant', content: 'previous assistant reply' }] },
+        { sourceEntry: { id: 'leaf-3' }, messages: [{ role: 'user', content: 'queued follow-up' }, { role: 'assistant', content: 'new assistant reply' }] },
+      ],
+      contextMessages: [
+        { role: 'user', content: 'old turn' },
+        { role: 'assistant', content: 'previous assistant reply' },
+        { role: 'user', content: 'queued follow-up' },
+        { role: 'assistant', content: 'new assistant reply' },
+      ],
+    },
+  }, { prompt: 'queued follow-up' })
+  assert.doesNotMatch(queued, /previous assistant reply/); assert.match(queued, /new assistant reply/); tests++
+  assert.throws(() => snapshot({ context: { contextEntries } }, { prompt: 'raw input', startLeafId: 'leaf-3' }), /request context unavailable/)
+  assert.throws(() => snapshot({ context: { llmMessages: [{ role: 'user', content: 'x'.repeat(LIMITS.contextChars + 1) }] } }, { prompt: 'x'.repeat(LIMITS.contextChars + 1) }), /context too large/)
+  assert.throws(() => snapshot({ context: { llmMessages: [{ role: 'user', content: 'token=ghp_1234567890abcdefghij' }] } }, { prompt: 'token=ghp_1234567890abcdefghij' }), /sensitive context/); tests++
+}
 console.log(`Wrap-up check: ${tests} scenarios passed (synthetic models, real Runtime HTTP)`)
