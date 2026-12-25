@@ -14,7 +14,10 @@ const flow = () => [extract({ facts: [evidence] }), answer([call('prompt'), call
 let tests = 0
 async function fixture({ responses = flow(), http, complete, timeoutMs = 3000, input = transcript } = {}) {
   const f = await runtimeFixture(), controller = new AbortController(), reports = [], completions = []
-  f.control.impl = http
+  f.control.impl = async (call, send) => {
+    if (http && await http(call, send)) return true
+    if (call.path === '/v1/prompt') { send(200, { instructions: 'Read policy and candidates; use a verified parent. Never force.' }); return true }
+  }
   const model = { id: 'synthetic-model' }
   const registry = { async complete(selected, context, options) {
     assert.equal(selected, model); assert.equal(options.maxRetries, 0); assert.equal(options.signal, controller.signal)
@@ -39,6 +42,52 @@ async function fixture({ responses = flow(), http, complete, timeoutMs = 3000, i
   assert.equal(r.calls.filter(call => call.method === 'PATCH' || call.method === 'DELETE').length, 0)
   assert.equal(r.calls.some(call => call.path === '/v1/memories' && call.method === 'GET'), false)
   tests++
+}
+{
+  const instructions = 'x'.repeat(45000)
+  assert.equal(Buffer.byteLength(instructions), 45000)
+  const r = await fixture({ http: (call, send) => {
+    if (call.path === '/v1/prompt') { send(200, { instructions }); return true }
+  } })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1)
+  assert.equal(r.writes[0].payload.content, text)
+  const body = r.completions[2].messages.find(message => message.toolCallId === 'tool-prompt').content[0].text
+  assert.ok(body.length <= 64000)
+  assert.equal(JSON.parse(body).prompt.instructions, instructions)
+  tests++
+}
+for (const agent_config of [null, []]) {
+  const r = await fixture({ http: (call, send) => {
+    if (call.path === '/v1/agent-config') { send(200, agent_config); return true }
+  } })
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); tests++
+}
+for (const agent_config of [{}, { workspace_mode: 'normal' }, { readonly: true }, { memory_off: true },
+  { workspace_mode: 'readonly' }, { workspace_mode: 'off' }, { workspace_mode: 'unknown' }]) {
+  const r = await fixture({ http: (call, send) => {
+    if (call.path === '/v1/agent-config') { send(200, agent_config); return true }
+  } })
+  const writable = Object.keys(agent_config).length === 0 || agent_config.workspace_mode === 'normal'
+  assert.equal(r.writes.length, writable ? 1 : 0)
+  assert.equal(r.reports.length, writable ? 0 : 1)
+  assert.equal(r.calls.filter(call => call.path === '/v1/memories').length, writable ? 1 : 0)
+  tests++
+}
+for (const prompt of [{}, { instructions: 42 }, { instructions: '   ' },
+  { instructions: 'x'.repeat(45000) + '\napi_key=fixture-secret-value' },
+  { instructions: '\n'.repeat(65000) + 'policy' }, { instructions: 'policy', extra: 'x'.repeat(65000) }]) {
+  const r = await fixture({ http: (call, send) => {
+    if (call.path === '/v1/prompt') { send(200, prompt); return true }
+  } })
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); tests++
+}
+for (const phase of ['recall', 'show']) {
+  const r = await fixture({ http: (call, send) => {
+    const memory = { id: parent, content: 'x'.repeat(17000) }
+    if (phase === 'recall' && call.path === '/v1/memories/recall') { send(200, { hits: [{ memory }] }); return true }
+    if (phase === 'show' && call.path === `/v1/memories/${parent}`) { send(200, memory); return true }
+  } })
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); tests++
 }
 {
   const responses = [extract({ facts: [evidence] }), answer([call('prompt'), call('recall', { text: 'release' }), call('show', { id: parent })]),

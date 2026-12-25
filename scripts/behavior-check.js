@@ -472,4 +472,126 @@ await scenario(async (h, f) => {
   assert.equal(patchCall.payload.expected_revision, 'rev-1')
 })
 
+await scenario(async (h, f) => {
+  await h.turn('/nomem diary regression')
+  const content = '完成日记回归测试'
+  const stored = { id: saved, content: '【2026-12-25】\n【21:15】' + content, title: '活动轨迹 2026-12-25', importance: 'trivial' }
+  f.control.impl = (call, send) => {
+    if (call.path === '/v1/memories' && call.method === 'POST') {
+      assert.equal(Object.hasOwn(call.payload, 'title'), false)
+      assert.equal(Object.hasOwn(call.payload, 'parent_id'), false)
+      assert.equal(call.payload.content, content)
+      f.entries.set(saved, stored); f.control.writes.push(call)
+      send(201, { id: saved }); return true
+    }
+  }
+  assert.deepEqual(h.tools.get('respire_memory_remember').parameters.required, ['content', 'importance'])
+  const result = await h.tool('remember', { content, importance: 'trivial' })
+  assert.equal(result.content, stored.content); assert.equal(result.title, stored.title)
+  assert.equal(result.importance, 'trivial'); assert.equal(f.control.writes.length, 1)
+  assert.ok(f.control.calls.some(call => call.method === 'GET' && call.path === `/v1/memories/${saved}`))
+})
+
+for (const title of [undefined, '', '   ', 42]) await scenario(async (h, f) => {
+  await h.turn('/nomem title validation')
+  await assert.rejects(h.tool('remember', { content: fact, importance: 'important', parent_id: parent, ...(title === undefined ? {} : { title }) }),
+    { message: 'Important memories require a non-empty title' })
+  assert.equal(f.control.writes.length, 0)
+})
+
+for (const change of ['missing-content', 'wrong-importance', 'titled-diary', 'important']) await scenario(async (h, f) => {
+  await h.turn('/nomem strict readback')
+  const args = { content: fact, importance: 'trivial' }
+  if (change === 'titled-diary' || change === 'important') args.title = fact
+  if (change === 'important') Object.assign(args, { importance: 'important', parent_id: parent })
+  f.control.impl = (call, send) => {
+    if (call.path === `/v1/memories/${saved}` && call.method === 'GET') {
+      send(200, { id: saved, title: fact, parent_id: parent, importance: change === 'wrong-importance' ? 'important' : args.importance,
+        content: change === 'missing-content' ? 'different' : '【2026-12-25】\n【21:15】' + fact }); return true
+    }
+  }
+  await assert.rejects(h.tool('remember', args), /Memory readback did not match the write/)
+  assert.equal(f.control.writes.length, 1)
+})
+
+const reviewProtocol = async (h, f) => {
+  await h.turn('/nomem review protocol regression')
+  const review_session = ' review / 中文?&= session '
+  const revision = 'record-revision-7', review_token = 'review-token-7'
+  const candidate = { entry: { ...f.entries.get(parent), expected_revision: revision, review_token, review_session }, score: 0.9 }
+  f.control.impl = (call, send) => {
+    if (call.path === '/v1/memories/candidates') {
+      assert.equal(call.payload.limit, 1); assert.equal(call.payload.cursor, 'page-2')
+      send(200, { merge: [], parent: [candidate], review_token, review_session, truncated: false, total_candidates: 1, next_cursor: 'page-3' }); return true
+    }
+    if (call.path === `/v1/memories/${parent}` && call.method === 'GET') {
+      send(200, { ...f.entries.get(parent), evidence: { record_revision: revision } }); return true
+    }
+    if (call.path === '/v1/memories' && call.method === 'POST') {
+      assert.equal(Object.hasOwn(call.payload, 'exact_revision'), false)
+      assert.equal(call.payload.review_token, review_token)
+    }
+  }
+  const candidates = await h.tool('candidates', { content: fact, limit: 1, cursor: 'page-2' })
+  const shown = await h.tool('show', { id: parent.slice(0, 8), review_session: candidates.review_session })
+  assert.equal(shown.expected_revision, revision)
+  const showCall = f.control.calls.find(call => call.path === `/v1/memories/${parent}`)
+  assert.equal(showCall.query.get('review_session'), review_session.trim())
+  await h.tool('update', { id: shown.id, title: 'Reviewed title', expected_revision: shown.expected_revision })
+  assert.equal(f.control.writes[0].payload.expected_revision, revision)
+  const legacy = { content: fact, importance: 'trivial', exact_revision: candidates.review_token }
+  assert.equal((await h.tool('remember', legacy)).content, fact)
+  assert.equal(legacy.exact_revision, review_token)
+  await h.tool('remember', { content: fact, importance: 'trivial', exact_revision: 'older-token', review_token })
+  assert.equal(f.control.writes.length, 3)
+}
+
+await scenario(async (h, f) => {
+  await h.turn('/nomem preserve explicit revisions')
+  f.entries.set(parent, { ...f.entries.get(parent), expected_revision: 'explicit', evidence: { record_revision: 'evidence' } })
+  for (const review_session of [undefined, '', '   ', 42]) {
+    assert.equal((await h.tool('show', { id: parent, review_session })).expected_revision, 'explicit')
+  }
+  assert.ok(f.control.calls.filter(call => call.path === `/v1/memories/${parent}`).every(call => !call.query.has('review_session')))
+  await h.tool('update', { id: parent, importance: 'trivial' })
+  assert.equal(f.control.writes.length, 1)
+})
+
+for (const large of [false, true]) await scenario(async (h, f) => {
+  await h.turn('/nomem candidate preview regression')
+  const entry = { ...f.entries.get(parent), content: '候选正文'.repeat(large ? 7000 : 10), expected_revision: 'revision', review_token: 'entry-token', review_session: 'entry-session' }
+  const result = { merge: [{ entry, score: 0.9, review_token: 'candidate-token' }], parent: [{ entry, score: 0.8 }],
+    review_token: 'response-token', review_session: 'response-session', truncated: true, total_candidates: 101, next_cursor: 'next-page' }
+  f.control.impl = (call, send) => {
+    if (call.path === '/v1/memories/candidates') { send(200, result); return true }
+  }
+  const actual = await h.tool('candidates', { content: fact, limit: 100, cursor: 'current-page' })
+  const expected = structuredClone(result)
+  if (large) for (const key of ['merge', 'parent']) expected[key][0].entry.content = entry.content.slice(0, 240)
+  assert.deepEqual(actual, expected)
+  if (large) assert.ok(JSON.stringify(actual).length < 24000)
+  const properties = h.tools.get('respire_memory_candidates').parameters.properties
+  assert.deepEqual(properties.limit, { type: 'integer', minimum: 1, maximum: 100 })
+  assert.equal(properties.cursor.type, 'string')
+  assert.equal(h.tools.get('respire_memory_remember').parameters.properties.review_token.type, 'string')
+  assert.equal(h.tools.get('respire_memory_show').parameters.properties.review_session.type, 'string')
+})
+
+await scenario(reviewProtocol)
+
+for (const status of [422, 503]) await scenario(async (h, f) => {
+  await h.turn('/nomem post-commit readback failure')
+  f.control.impl = (call, send) => {
+    if (call.path === `/v1/memories/${saved}` && call.method === 'GET') {
+      send(status, { code: status === 422 ? 'candidate_review_required' : 'index_pending' })
+      return true
+    }
+  }
+  await assert.rejects(
+    h.tool('remember', { content: fact, importance: 'trivial' }),
+    error => /Memory write unconfirmed/.test(error.message) && !/candidate_review_required|index_pending/.test(error.code ?? ''),
+  )
+  assert.equal(f.control.writes.length, 1)
+})
+
 console.log(`Behavior check: ${groups} scenario groups passed (real Runtime HTTP, foreground tools, write guards, lifecycle)`)
