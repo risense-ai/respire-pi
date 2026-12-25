@@ -39,7 +39,7 @@ export async function runtimeFixture() {
       if (control.impl && await control.impl(call, send)) return
       const { path, method } = call
       if (path === '/v1/health') return send(200, control.health)
-      if (path === '/v1/prompt') return send(200, { prompt: 'Read policy and candidates; use a verified parent. Never force.' })
+      if (path === '/v1/prompt') return send(200, { instructions: 'Read policy and candidates; use a verified parent. Never force.', prompt: 'Read policy and candidates; use a verified parent. Never force.' })
       if (path === '/v1/agent-config') return send(200, { mode: 'normal' })
       if (path === '/v1/taxonomy') return send(200, { categories: [] })
       if (path === '/v1/tree') return send(200, { nodes: [] })
