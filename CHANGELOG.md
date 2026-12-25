@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.19
+
+- Raise the background wrap-up prompt response limit to 64,000 characters so the full 42 KB M18 policy fits without truncation (#15).
+- Compact candidate data for review and allow the protocol field `review_token` through Runtime secret preflight while retaining checks for credentials and secret values.
+- Allow trivial daily diaries without titles and verify memory writes by reading back the saved records.
+
 ## 0.1.18
 
 - Slice background wrap-up turns using `ctx.sessionManager.getLeafId()` + `event.context.contextEntries` (falling back to strict prompt matching for queued `steer`/`followUp` inputs), eliminating `Background memory context unavailable` caused by dead `event.messageType` checks or prompt rewriting.
