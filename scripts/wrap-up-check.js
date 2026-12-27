@@ -12,8 +12,9 @@ const call = (command, extra = {}) => ({ type: 'toolCall', id: `tool-${command}`
 const flow = () => [extract({ facts: [evidence] }), answer([call('prompt'), call('recall', { text: 'release smoke test' })]),
   answer([call('show', { id: parent })]), answer([call('remember', { text, title: text, parent })])]
 let tests = 0
-async function fixture({ responses = flow(), http, complete, timeoutMs = 3000, input = transcript } = {}) {
+async function fixture({ responses = flow(), http, complete, setup, timeoutMs = 3000, input = transcript } = {}) {
   const f = await runtimeFixture(), controller = new AbortController(), reports = [], completions = []
+  setup?.(f)
   f.control.impl = async (call, send) => {
     if (http && await http(call, send)) return true
     if (call.path === '/v1/prompt') { send(200, { instructions: 'Read policy and candidates; use a verified parent. Never force.' }); return true }
@@ -245,5 +246,114 @@ for (const finish of [{ facts: [] }, { result: 'nothing-to-store', ids: [] }]) {
   assert.throws(() => snapshot({ context: { contextEntries } }, { prompt: 'raw input', startLeafId: 'leaf-3' }), /request context unavailable/)
   assert.throws(() => snapshot({ context: { llmMessages: [{ role: 'user', content: 'x'.repeat(LIMITS.contextChars + 1) }] } }, { prompt: 'x'.repeat(LIMITS.contextChars + 1) }), /context too large/)
   assert.throws(() => snapshot({ context: { llmMessages: [{ role: 'user', content: 'token=ghp_1234567890abcdefghij' }] } }, { prompt: 'token=ghp_1234567890abcdefghij' }), /sensitive context/); tests++
+}
+const diary = 'The release smoke test completed; deployment remains pending.'
+const diaryCall = () => call('remember', { text: diary, importance: 'trivial' })
+const prerequisites = () => answer([call('prompt'), call('recall', { text })])
+{
+  const r = await fixture({ responses: [extract({ facts: [], diary: `  ${diary}  ` }), prerequisites(), answer([diaryCall()])] })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1)
+  assert.equal(r.writes[0].payload.importance, 'trivial'); assert.equal(r.writes[0].payload.content, diary)
+  assert.equal(r.writes[0].payload.title, undefined); assert.equal(r.writes[0].payload.parent_id, undefined)
+  const writeIndex = r.calls.findIndex(c => c.method === 'POST' && c.path === '/v1/memories')
+  assert.ok(r.calls.slice(writeIndex + 1).some(c => c.method === 'GET' && c.path.endsWith('bcdef123-1111-2222-3333-444455556666')))
+  tests++
+}
+const recallIds = Array.from({ length: 5 }, (_, i) => `abcdef1${i}-1111-2222-3333-444455556666`)
+for (const readCandidates of [false, true]) {
+  const responses = [extract({ facts: [evidence], diary }), prerequisites(), answer([diaryCall()])]
+  if (readCandidates) responses.push(answer(recallIds.map(id => call('show', { id }))))
+  responses.push(answer([call('remember', { text, title: text, parent })]))
+  const r = await fixture({ responses, setup: f => {
+    for (const id of recallIds) f.entries.set(id, { id, content: 'Existing related record.', title: 'Existing record' })
+  }, http: (c, send) => {
+    if (c.path === '/v1/memories/recall') { send(200, { hits: recallIds.map(id => ({ memory: { id }, score: 0.8 })) }); return true }
+  } })
+  assert.equal(r.writes.length, readCandidates ? 2 : 1)
+  assert.equal(r.writes[0].payload.importance, 'trivial')
+  assert.equal(r.reports.length, readCandidates ? 0 : 1)
+  if (!readCandidates) assert.doesNotMatch(r.reports[0], /store unconfirmed/)
+  tests++
+}
+for (const scores of [[0.9, 0.4], [0.6, 0.4]]) {
+  const other = recallIds[1]
+  const responses = [extract({ facts: [evidence] }), prerequisites(),
+    answer([call('candidates', { text, limit: 100, cursor: 'page-one' })]),
+    answer([call('show', { id: parent, review_session: 'review-one' }),
+      ...(scores[0] < 0.75 ? [call('show', { id: other, review_session: 'review-one' })] : [])]),
+    answer([call('update', { id: parent, text: `Existing release policy.\n${text}`, expected_revision: 'revision-one' })])]
+  const r = await fixture({ responses, setup: f => {
+    f.entries.set(other, { id: other, content: 'Other record.' })
+    f.entries.get(parent).evidence = { record_revision: 'revision-one' }
+  }, http: (c, send) => {
+    if (c.path === '/v1/memories/candidates') {
+      assert.equal(c.payload.limit, 100); assert.equal(c.payload.cursor, 'page-one')
+      send(200, { merge: [parent, other].map((id, i) => ({ score: scores[i], entry: { id, content: 'x'.repeat(20000), title: 'Existing record', private_metadata: 'x'.repeat(20000) } })),
+        parent: [], review_session: 'review-one', review_token: 'review-token-one' }); return true
+    }
+  } })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1)
+  assert.equal(r.writes[0].method, 'PATCH'); assert.equal(r.writes[0].path, `/v1/memories/${parent}`)
+  assert.equal(r.writes[0].payload.expected_revision, 'revision-one'); assert.equal(r.writes[0].payload.title, text)
+  assert.ok(r.calls.some(c => c.path === `/v1/memories/${parent}` && c.query.get('review_session') === 'review-one'))
+  const result = JSON.parse(r.completions[3].messages.find(m => m.toolCallId === 'tool-candidates').content[0].text)
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 16000)
+  assert.ok(result.merge.every(hit => hit.entry.content.length <= 240 && !Object.hasOwn(hit.entry, 'private_metadata')))
+  assert.equal(r.calls.filter(c => c.method === 'GET' && c.path === `/v1/memories/${parent}`).length, 2)
+  tests++
+}
+{
+  const r = await fixture({ responses: [extract({ facts: [evidence], diary }), prerequisites(), answer([diaryCall()]), extract({ result: 'pending', ids: [] })] })
+  assert.equal(r.writes.length, 1); assert.deepEqual(r.reports, []); tests++
+}
+for (const phase of ['dispatch', 'preflight', 'readback']) {
+  let diaryPosted = false
+  const r = await fixture({ responses: [extract({ facts: [evidence], diary }), prerequisites(), answer([diaryCall()]),
+    answer([call('show', { id: parent })]), answer([call('remember', { text, title: text, parent })])], http: (c, send) => {
+    if (c.path === '/v1/memories' && c.payload.importance === 'trivial') diaryPosted = true
+    if (phase === 'dispatch' && c.path === '/v1/memories' && c.payload.importance === 'important') { send(500, {}); return true }
+    if (phase === 'preflight' && c.method === 'GET' && c.path === `/v1/memories/${parent}`) { send(404, {}); return true }
+    if (phase === 'readback' && diaryPosted && c.method === 'GET' && c.path.endsWith('bcdef123-1111-2222-3333-444455556666')) {
+      send(200, { id: 'bcdef123-1111-2222-3333-444455556666', importance: 'important', content: diary }); return true
+    }
+  } })
+  assert.equal(r.writes.length, 1); assert.equal(r.reports.length, 1)
+  if (phase !== 'preflight') assert.match(r.reports[0], /store unconfirmed/)
+  else assert.doesNotMatch(r.reports[0], /store unconfirmed/)
+  tests++
+}
+for (const [value, input] of [
+  ['api_key=fixture-secret-value', transcript], ['x'.repeat(1501), transcript],
+  ['Process completed.', JSON.stringify([{ role: 'assistant', text: 'Completed.' }])],
+  ['Process completed.', JSON.stringify([{ role: 'toolResult', text: 'Completed.', confirmed: false }])],
+  ['Process\u0001completed.', transcript], [42, transcript],
+]) {
+  const r = await fixture({ responses: [extract({ facts: [], diary: value })], input })
+  assert.equal(r.calls.length, 0); assert.equal(r.reports.length, 1); tests++
+}
+{
+  const r = await fixture({ responses: [extract({ facts: [evidence], diary }), prerequisites(),
+    answer([call('remember', { text: 'Invented diary.', importance: 'trivial' })])] })
+  assert.equal(r.writes.length, 0); assert.equal(r.reports.length, 1); tests++
+}
+{
+  const r = await fixture({ responses: [extract({ facts: [evidence], diary }), prerequisites(), answer([diaryCall()]),
+    answer([call('candidates', { text }), call('taxonomy'), call('show', { id: parent, review_session: 'review-new' })]),
+    answer([call('remember', { text, title: text, parent, review_token: 'review-new' })])], http: (c, send) => {
+    if (c.path === '/v1/memories/candidates') { send(200, { merge: [], parent: [], review_token: 'review-new', review_session: 'review-new' }); return true }
+  } })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 2)
+  assert.equal(r.writes[0].payload.importance, 'trivial')
+  assert.equal(r.writes[1].payload.importance, 'important'); assert.equal(r.writes[1].payload.review_token, 'review-new')
+  assert.ok(r.calls.some(c => c.path === '/v1/taxonomy')); tests++
+}
+for (const result of ['stored', 'pending']) {
+  const r = await fixture({ responses: [extract({ facts: [evidence], diary }), prerequisites(), answer([diaryCall()]), extract({ result, ids: [] })] })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1); tests++
+}
+{
+  const r = await fixture({ input: JSON.stringify([{ role: 'toolResult', text: 'Tests completed.', confirmed: true }]),
+    responses: [extract({ facts: [], diary }), prerequisites(), answer([diaryCall()])] })
+  assert.deepEqual(r.reports, []); assert.equal(r.writes.length, 1); tests++
 }
 console.log(`Wrap-up check: ${tests} scenarios passed (synthetic models, real Runtime HTTP)`)

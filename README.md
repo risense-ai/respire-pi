@@ -152,8 +152,8 @@ review using the host ModelRegistry, configured provider, and authentication.
 Pi finishes the normal answer without waiting. Worker text and hidden reasoning
 are never sent to the UI, session history, or editor history.
 
-Only real user input arms the worker. Each input allows at most four model
-requests, eight memory operations, one write attempt, and 30 seconds total.
+Only real user input arms the worker. Each input allows at most ten model
+requests, eighteen memory operations, one write attempt per track, and 45 seconds total.
 New input, including queued steering/follow-up, reload, session switch, and
 shutdown cancel it. Failed or aborted main runs do not start it; prefix requests
 are handled by the main assistant and never start a second curator.
@@ -163,13 +163,18 @@ credential-bearing context is rejected. It extracts at most one confirmed fact,
 preserves complete observed lines verbatim (including negation), and uses a
 deterministic title. Questions, proposals, and unsupported assistant assertions
 are rejected. Policy/config reads, same-subject recall, candidate-body reads,
-and a shown parent precede writing. The worker cannot update, merge, delete,
+and a shown parent precede new important facts. Dual-track writes save an optional
+`trivial` process diary first, without candidate-body or parent requirements.
+Durable facts prefer in-place `update` with `expected_revision` for existing
+subjects; new important facts use taxonomy, a verified parent and review token.
+A pending important fact does not discard a verified diary. The worker cannot merge, delete,
 run shell commands, or manage accounts or the runtime. Content writes are read
 back. Unknown writes are never automatically retried.
 
 There is no whole-store timestamp suppression: a parallel client's write cannot
 prove this request was stored. The bounded worker uses its own recall and body
-reads, which can mean a redundant review. Finding no confirmed fact produces no write
+reads, which can mean a redundant review. Finding neither a confirmed fact nor a
+process diary produces no write
 and no visible reply. Failed or unconfirmed work produces a short fixed warning,
 never raw diagnostics or worker prose. Provider cancellation depends on the
 provider honoring its signal; the worker itself stops at its deadline and
